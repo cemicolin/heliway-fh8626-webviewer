@@ -40,6 +40,9 @@ CAMERA_SUBNET_PREFIXES = ("172.16.10.", "192.168.4.", "192.168.80.", "192.168.10
 RECORDINGS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "recordings")
 os.makedirs(RECORDINGS_DIR, exist_ok=True)
 
+# Return to neutral if the browser goes silent this long (it repeats held keys every 150 ms)
+CONTROL_TIMEOUT_S = 0.5
+
 
 def detect_camera_gateway() -> str:
     """Detect the camera gateway IP across Windows, Linux, and macOS."""
@@ -94,6 +97,8 @@ class CameraEngine:
         self.trim = 0
         self.control_enabled = False
         self.control_variant = "vison_66"  # "vison_66" or "heliway_ff"
+        self.control_hz = 20  # drive packets per second sent to the car
+        self.last_control_time = 0.0
 
         # Subscribers for binary video stream
         self.subscribers: list[queue.Queue[tuple[bool, bytes]]] = []
@@ -179,14 +184,21 @@ class CameraEngine:
 
     def _control_loop(self) -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        next_send = time.monotonic()
         while self.running:
+            now = time.monotonic()
+            if now - self.last_control_time > CONTROL_TIMEOUT_S:
+                self.throttle = 128
+                self.steering = 128
             if self.connected and self.control_enabled:
                 pkt = self.build_control_packet()
                 try:
                     sock.sendto(pkt, (self.camera_ip, self.control_port))
                 except Exception:
                     pass
-            time.sleep(0.05)  # 20 Hz control rate (low Wi-Fi contention)
+            # Schedule from the previous deadline so the average rate holds; skip missed slots
+            next_send = max(next_send + 1.0 / self.control_hz, now)
+            time.sleep(max(0.0, next_send - time.monotonic()))
 
     def _video_loop(self) -> None:
         last_rate_time = time.monotonic()
@@ -547,6 +559,14 @@ HTML_PAGE = """<!DOCTYPE html>
           <option value="heliway_ff">Heliway (0xFF 0x08)</option>
         </select>
       </div>
+      <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:8px; font-size:0.8rem; color:var(--muted);">
+        <label for="selRate">Command Rate:</label>
+        <select id="selRate" onchange="this.blur(); updateDriveConfig()" style="width:150px;">
+          <option value="20">20 per second</option>
+          <option value="40">40 per second</option>
+          <option value="60">60 per second</option>
+        </select>
+      </div>
       <div style="display:flex; align-items:center; gap:8px; margin-bottom:6px; font-size:0.8rem; color:var(--muted);">
         <span style="white-space:nowrap;">Drive Power:</span>
         <input id="rngPower" type="range" min="30" max="100" value="55" oninput="document.getElementById('valPower').textContent=this.value+'%';" onchange="updateDriveConfig()">
@@ -843,6 +863,12 @@ window.addEventListener('keyup', (e) => {
   if (k === 'd' || e.key === 'ArrowRight') setKey('d', false);
 });
 
+// Repeat held keys so the server's auto-stop only fires when this page goes silent
+setInterval(() => {
+  const held = keys.w || keys.a || keys.s || keys.d;
+  if (held && document.getElementById('chkDrive').checked) sendDriveUpdate();
+}, 150);
+
 async function updateDriveConfig() {
   sendDriveUpdate();
 }
@@ -867,16 +893,19 @@ async function sendDriveUpdate() {
     do {
       controlDirty = false;
       const vals = computeDriveValues();
-      await fetch('/api/control', {
+      const res = await fetch('/api/control', {
         method: 'POST',
+        signal: AbortSignal.timeout(1000),
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
           throttle: vals.throttle,
           steering: vals.steering,
           control_enabled: document.getElementById('chkDrive').checked,
-          control_variant: document.getElementById('selVariant').value
+          control_variant: document.getElementById('selVariant').value,
+          control_hz: parseInt(document.getElementById('selRate').value, 10)
         })
       });
+      await res.text(); // Finish the response so the browser can reuse the connection
     } while (controlDirty);
   } catch (_) {
   } finally {
@@ -890,6 +919,11 @@ async function sendDriveUpdate() {
 
 
 class RequestHandler(http.server.BaseHTTPRequestHandler):
+    # Keep connections open so drive commands do not each pay for a new TCP + TLS handshake
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+    timeout = 30  # Drop idle or dead connections
+
     def log_message(self, format: str, *args: Any) -> None:
         pass  # Keep console clean
 
@@ -962,6 +996,8 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
             ENGINE.auto_detect = bool(payload.get("auto_detect", ENGINE.auto_detect))
             self._send_json({"ok": True})
         elif self.path == "/api/control":
+            ENGINE.last_control_time = time.monotonic()
+            ENGINE.control_hz = max(10, min(100, int(payload.get("control_hz", ENGINE.control_hz))))
             ENGINE.throttle = int(payload.get("throttle", 128))
             ENGINE.steering = int(payload.get("steering", 128))
             ENGINE.control_enabled = bool(payload.get("control_enabled", False))

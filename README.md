@@ -65,6 +65,8 @@ If you want to keep your PC on your home network while viewing the camera (or pl
    ```
 4. Open `https://<pi-lan-ip>:8000` in Chrome/Edge (accept the self-signed certificate warning once), **or** run without `--ssl` and tunnel over SSH (`ssh -L 8000:127.0.0.1:8000 pi@<pi-lan-ip>`) to `http://127.0.0.1:8000`.
 
+> **Driving Through the Pi:** While you hold a key, the browser repeats the command every 150 ms and the Pi sends it to the car at the selected **Command Rate** (20, 40, or 60 per second). If the Pi hears nothing from the browser for 0.5 seconds, it sends "stop" to the car. This does not cover losing the Pi-to-car Wi-Fi link, so test with the wheels off the ground first.
+
 > **SD Card Wear Note:** No endurance SD card is needed. Live streaming runs entirely in RAM with zero continuous disk writes, and **Save Snapshot (PNG)** / **Record Video (`.webm`)** save directly in your client browser. Only the optional **Record Raw Stream** button writes `.h264` files to `recordings/` on the Pi.
 
 ---
